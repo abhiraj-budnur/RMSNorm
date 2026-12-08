@@ -1,5 +1,5 @@
 #include <cuda_runtime.h>
-
+#include <thread>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -244,30 +244,98 @@ void cpu_refernce(
     int rows,
     float eps)
 {
-   for (int row = 0; row < rows; ++row)
+   // Automatically detect available logical CPU processors.
+   unsigned int num_threads =
+       std::thread::hardware_concurrency();
+
+   // Fallback if hardware detection is unavailable.
+   if (num_threads == 0)
    {
-      const size_t base = static_cast<size_t>(row) * N;
-      double sum_sq = 0.0;
+      num_threads = 1;
+   }
 
-      for (int j = 0; j < N; ++j)
+   // Do not create more threads than rows.
+   num_threads = std::min(
+       num_threads,
+       static_cast<unsigned int>(rows));
+
+   std::cout << "CPU Threads: "
+             << num_threads << '\n';
+
+   std::vector<std::thread> workers;
+   workers.reserve(num_threads);
+
+   auto worker = [&](int start_row, int end_row)
+   {
+      for (int row = start_row; row < end_row; ++row)
       {
-         const double u =
-             static_cast<double>(input[base + j]) +
-             static_cast<double>(residual[base + j]);
+         const size_t base =
+             static_cast<size_t>(row) * N;
 
-         sum_sq += u * u;
+         double sum_sq = 0.0;
+
+         // Residual addition and sum of squares.
+         for (int j = 0; j < N; ++j)
+         {
+            const double u =
+                static_cast<double>(input[base + j]) +
+                static_cast<double>(residual[base + j]);
+
+            sum_sq += u * u;
+         }
+
+         // Calculate inverse RMS.
+         const double mean_sq =
+             sum_sq / static_cast<double>(N);
+
+         const double inv_rms =
+             1.0 / std::sqrt(
+                       mean_sq + static_cast<double>(eps));
+
+         // Normalize and apply learned weights.
+         for (int j = 0; j < N; ++j)
+         {
+            const double u =
+                static_cast<double>(input[base + j]) +
+                static_cast<double>(residual[base + j]);
+
+            output[base + j] =
+                static_cast<float>(
+                    u * inv_rms *
+                    static_cast<double>(weight[j]));
+         }
       }
-      const double inv_rms = 1.0 / std::sqrt(sum_sq / N + static_cast<double>(eps));
+   };
 
-      for (int j = 0; j < N; ++j)
-      {
-         const double u =
-             static_cast<double>(input[base + j]) +
-             static_cast<double>(residual[base + j]);
+   // Distribute rows evenly among all workers.
+   const int base_rows =
+       rows / static_cast<int>(num_threads);
 
-         output[base + j] = static_cast<float>(
-             u * inv_rms * static_cast<double>(weight[j]));
-      }
+   const int remainder =
+       rows % static_cast<int>(num_threads);
+
+   int start_row = 0;
+
+   for (unsigned int t = 0; t < num_threads; ++t)
+   {
+      const int thread_rows =
+          base_rows +
+          (t < static_cast<unsigned int>(remainder) ? 1 : 0);
+
+      const int end_row = start_row + thread_rows;
+
+      workers.emplace_back(
+          worker,
+          start_row,
+          end_row);
+
+      start_row = end_row;
+   }
+
+   // Wait for every CPU worker to finish.
+   for (auto &thread : workers)
+   {
+      thread.join();
    }
 }
 

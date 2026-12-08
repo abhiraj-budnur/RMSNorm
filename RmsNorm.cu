@@ -1,6 +1,6 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
-
+#include <thread>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -167,26 +167,87 @@ void cpu_rmsnorm(
     int rows,
     float eps)
 {
-   for (int row = 0; row < rows; ++row)
+   // Detect maximum available hardware concurrency.
+   unsigned int num_threads =
+       std::thread::hardware_concurrency();
+
+   // Fallback if detection fails.
+   if (num_threads == 0)
    {
-      const size_t base = static_cast<size_t>(row) * N;
+      num_threads = 1;
+   }
 
-      double sum_sq = 0.0;
+   // Never create more workers than rows.
+   num_threads = std::min(
+       num_threads,
+       static_cast<unsigned int>(rows));
 
-      for (int j = 0; j < N; ++j)
+   std::cout << "CPU Threads: "
+             << num_threads << '\n';
+
+   std::vector<std::thread> workers;
+   workers.reserve(num_threads);
+
+   auto worker = [&](int start_row, int end_row)
+   {
+      for (int row = start_row; row < end_row; ++row)
       {
-         const double v = input[base + j];
-         sum_sq += v * v;
-      }
+         const size_t base =
+             static_cast<size_t>(row) * N;
 
-      const double mean_sq = sum_sq / N;
-      const double inv_rms = 1.0 / std::sqrt(mean_sq + eps);
+         double sum_sq = 0.0;
 
-      for (int j = 0; j < N; ++j)
-      {
-         output[base + j] = static_cast<float>(
-             static_cast<double>(input[base + j]) * inv_rms * weight[j]);
+         for (int j = 0; j < N; ++j)
+         {
+            const double v = input[base + j];
+            sum_sq += v * v;
+         }
+
+         const double mean_sq =
+             sum_sq / static_cast<double>(N);
+
+         const double inv_rms =
+             1.0 / std::sqrt(mean_sq + eps);
+
+         for (int j = 0; j < N; ++j)
+         {
+            output[base + j] =
+                static_cast<float>(
+                    static_cast<double>(input[base + j]) *
+                    inv_rms *
+                    weight[j]);
+         }
       }
+   };
+
+   // Distribute rows as evenly as possible.
+   const int base_rows =
+       rows / static_cast<int>(num_threads);
+
+   const int remainder =
+       rows % static_cast<int>(num_threads);
+
+   int start_row = 0;
+
+   for (unsigned int t = 0; t < num_threads; ++t)
+   {
+      const int thread_rows =
+          base_rows + (t < static_cast<unsigned int>(remainder) ? 1 : 0);
+
+      const int end_row = start_row + thread_rows;
+
+      workers.emplace_back(
+          worker,
+          start_row,
+          end_row);
+
+      start_row = end_row;
+   }
+
+   // Synchronize all CPU workers.
+   for (auto &thread : workers)
+   {
+      thread.join();
    }
 }
 
