@@ -8,15 +8,15 @@ FP32 RMSNorm over 128 rows of about 16K elements, validated against a CPU refere
 
 | File | Description |
 |---|---|
-| `RmsNorm.cu` | Standalone RMSNorm, 128 threads per block, row length 16,384. [TODO: one line on the reduction approach] |
-| `residualRMSNorm.cu` | Residual add + RMSNorm in one fused kernel (512 threads per block, row length 16,383), compared with an unfused version. [TODO: define "unfused", e.g. two kernels with an intermediate tensor] |
+| `RmsNorm.cu` | Standalone RMSNorm, 128 threads per block, row length 16,384. |
+| `residualRMSNorm.cu` | Residual add + RMSNorm in one fused kernel (512 threads per block, row length 16,383), compared with an unfused version. |
 
 ## Setup
 
 | Item | Value |
 |---|---|
 | GPU | NVIDIA GeForce RTX 5060 Ti (Blackwell, sm_120, 36 SMs), Vast.ai |
-| Driver | 595.99.02 (CUDA 13.2 reported). `nvcc` version: [TODO] |
+| Driver | 595.99.02 (CUDA 13.2 reported). |
 | Shape | 128 rows, FP32, epsilon 1e-5 |
 | Input | Random values, seed 12345 |
 | Build | `nvcc -O3 -lineinfo -arch=sm_120 -Xcompiler -fopenmp RmsNorm.cu -o RmsNorm` |
