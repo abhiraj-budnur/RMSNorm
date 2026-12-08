@@ -1,6 +1,8 @@
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
-
+#include <cuda_fp16.h>
+#include <type_traits>
+#include <string>
 #include <thread>
 #include <cmath>
 #include <iomanip>
@@ -18,29 +20,100 @@ constexpr int WARPS = THREADS / 32;
 constexpr int RNG_THREADS = 256;
 constexpr float EPSILON = 1.0e-5f;
 
-#define CUDA_CHECK(call)                                                   \
-   do                                                                      \
-   {                                                                       \
-      cudaError_t err = (call);                                            \
-      if (err != cudaSuccess)                                              \
-      {                                                                    \
-         std::cerr << "CUDA Error: " << cudaGetErrorString(err)            \
-                   << " at " << __FILE__ << ":" << __LINE__ << "\n";       \
-         std::exit(EXIT_FAILURE);                                          \
-      }                                                                    \
+#define CUDA_CHECK(call)                                             \
+   do                                                                \
+   {                                                                 \
+      cudaError_t err = (call);                                      \
+      if (err != cudaSuccess)                                        \
+      {                                                              \
+         std::cerr << "CUDA Error: " << cudaGetErrorString(err)      \
+                   << " at " << __FILE__ << ":" << __LINE__ << "\n"; \
+         std::exit(EXIT_FAILURE);                                    \
+      }                                                              \
    } while (0)
 
-// ============================================================
-// GPU RANDOM INITIALIZATION - PHILOX
-// ============================================================
+constexpr float INT8_SCALE = 1.0f / 32.0f;
+constexpr float INT8_INV_SCALE = 32.0f;
 
+template <typename T>
+struct TypeConverter;
+
+// FP32
+template <>
+struct TypeConverter<float>
+{
+   __device__ __host__ static float to_float(float x)
+   {
+      return x;
+   }
+
+   __device__ __host__ static float from_float(float x)
+   {
+      return x;
+   }
+};
+
+// FP16
+template <>
+struct TypeConverter<__half>
+{
+   __device__ __host__ static float to_float(__half x)
+   {
+#ifdef __CUDA_ARCH__
+      return __half2float(x);
+#else
+      return static_cast<float>(x);
+#endif
+   }
+
+   __device__ __host__ static __half from_float(float x)
+   {
+#ifdef __CUDA_ARCH__
+      return __float2half_rn(x);
+#else
+      return __half(x);
+#endif
+   }
+};
+
+// INT8
+template <>
+struct TypeConverter<int8_t>
+{
+   __device__ __host__ static float to_float(int8_t x)
+   {
+      return static_cast<float>(x) * INT8_SCALE;
+   }
+
+   __device__ __host__ static int8_t from_float(float x)
+   {
+      const float q = nearbyintf(x * INT8_INV_SCALE);
+
+      return static_cast<int8_t>(
+          fminf(127.0f, fmaxf(-128.0f, q)));
+   }
+};
+
+template <typename T>
+__device__ __forceinline__ float load_as_float(const T *ptr, int idx)
+{
+   return TypeConverter<T>::to_float(ptr[idx]);
+}
+
+template <typename T>
+__device__ __forceinline__ void store_from_float(T *ptr, int idx, float value)
+{
+   ptr[idx] = TypeConverter<T>::from_float(value);
+}
+template <typename T>
 __global__ void philox_normal_init(
-    float *__restrict__ output,
+    T *__restrict__ output,
     size_t count,
     unsigned long long seed)
 {
    const size_t tid =
-       static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       static_cast<size_t>(blockIdx.x) * blockDim.x +
+       threadIdx.x;
 
    const size_t stride =
        static_cast<size_t>(blockDim.x) * gridDim.x;
@@ -53,9 +126,6 @@ __global__ void philox_normal_init(
        0,
        &state);
 
-   // Each thread generates four Gaussian values per iteration.
-   // The sequence is deterministic for a given seed and layout.
-
    size_t idx = tid * 4;
    const size_t step = stride * 4;
 
@@ -64,70 +134,70 @@ __global__ void philox_normal_init(
       const float4 values = curand_normal4(&state);
 
       if (idx < count)
-         output[idx] = values.x;
+         store_from_float(output, idx, values.x);
 
       if (idx + 1 < count)
-         output[idx + 1] = values.y;
+         store_from_float(output, idx + 1, values.y);
 
       if (idx + 2 < count)
-         output[idx + 2] = values.z;
+         store_from_float(output, idx + 2, values.z);
 
       if (idx + 3 < count)
-         output[idx + 3] = values.w;
+         store_from_float(output, idx + 3, values.w);
 
       idx += step;
    }
 }
 
+template <typename T>
 void launch_gpu_initialization(
-    float *d_input,
-    float *d_residual,
-    float *d_weight,
+    T *d_input,
+    T *d_residual,
+    T *d_weight,
     size_t count,
     unsigned long long seed,
     int max_grid)
 {
-   constexpr size_t ELEMENTS_PER_BLOCK = RNG_THREADS * 4;
+   constexpr size_t ELEMENTS_PER_BLOCK =
+       RNG_THREADS * 4;
 
    auto get_blocks = [&](size_t n)
    {
       return static_cast<int>(
           std::min(
-              (n + ELEMENTS_PER_BLOCK - 1) / ELEMENTS_PER_BLOCK,
+              (n + ELEMENTS_PER_BLOCK - 1) /
+                  ELEMENTS_PER_BLOCK,
               static_cast<size_t>(max_grid)));
    };
 
-   const unsigned long long input_seed =
-       seed + 0x9E3779B97F4A7C15ULL;
-
-   const unsigned long long residual_seed =
-       seed + 0xD1B54A32D192ED03ULL;
-
-   const unsigned long long weight_seed =
-       seed + 0x94D049BB133111EBULL;
-
-   philox_normal_init<<<get_blocks(count), RNG_THREADS>>>(
-       d_input, count, input_seed);
+   philox_normal_init<T>
+       <<<get_blocks(count), RNG_THREADS>>>(
+           d_input,
+           count,
+           seed + 0x9E3779B97F4A7C15ULL);
 
    CUDA_CHECK(cudaGetLastError());
 
-   philox_normal_init<<<get_blocks(count), RNG_THREADS>>>(
-       d_residual, count, residual_seed);
+   philox_normal_init<T>
+       <<<get_blocks(count), RNG_THREADS>>>(
+           d_residual,
+           count,
+           seed + 0xD1B54A32D192ED03ULL);
 
    CUDA_CHECK(cudaGetLastError());
 
-   philox_normal_init<<<get_blocks(N), RNG_THREADS>>>(
-       d_weight, N, weight_seed);
+   philox_normal_init<T>
+       <<<get_blocks(N), RNG_THREADS>>>(
+           d_weight,
+           N,
+           seed + 0x94D049BB133111EBULL);
 
    CUDA_CHECK(cudaGetLastError());
 }
 
-// ============================================================
 // WARP REDUCTION
-// ============================================================
 
-__device__ __forceinline__
-float warp_reduce_sum(float value)
+__device__ __forceinline__ float warp_reduce_sum(float value)
 {
    for (int offset = 16; offset > 0; offset >>= 1)
    {
@@ -137,8 +207,7 @@ float warp_reduce_sum(float value)
    return value;
 }
 
-__device__ __forceinline__
-float block_reduce_sum(float value, float *scratch)
+__device__ __forceinline__ float block_reduce_sum(float value, float *scratch)
 {
    const int lane = threadIdx.x & 31;
    const int warp = threadIdx.x >> 5;
@@ -169,16 +238,14 @@ float block_reduce_sum(float value, float *scratch)
    return scratch[0];
 }
 
-// ============================================================
 // FUSED RESIDUAL + RMSNORM
-// ============================================================
 
-template <int BLOCK_THREADS>
+template <typename T, int BLOCK_THREADS>
 __global__ void residual_rmsnorm_kernel(
-    const float *__restrict__ input,
-    const float *__restrict__ residual,
-    const float *__restrict__ weight,
-    float *__restrict__ output,
+    const T *__restrict__ input,
+    const T *__restrict__ residual,
+    const T *__restrict__ weight,
+    T *__restrict__ output,
     int rows,
     float eps)
 {
@@ -194,9 +261,9 @@ __global__ void residual_rmsnorm_kernel(
    const size_t base =
        static_cast<size_t>(row) * N;
 
-   const float *x = input + base;
-   const float *r = residual + base;
-   float *y = output + base;
+   const T *x = input + base;
+   const T *r = residual + base;
+   T *y = output + base;
 
    __shared__ float scratch[BLOCK_THREADS / 32];
 
@@ -210,12 +277,18 @@ __global__ void residual_rmsnorm_kernel(
 
       if (idx < N)
       {
-         const float u = x[idx] + r[idx];
+         const float xv =
+             load_as_float(x, idx);
+
+         const float rv =
+             load_as_float(r, idx);
+
+         const float u = xv + rv;
 
          values[i] = u;
 
-         local_sum_sq = fmaf(
-             u, u, local_sum_sq);
+         local_sum_sq =
+             fmaf(u, u, local_sum_sq);
       }
    }
 
@@ -235,20 +308,24 @@ __global__ void residual_rmsnorm_kernel(
 
       if (idx < N)
       {
-         y[idx] =
-             (values[i] * inv_rms) * weight[idx];
+         const float w =
+             load_as_float(weight, idx);
+
+         const float result =
+             (values[i] * inv_rms) * w;
+
+         store_from_float(y, idx, result);
       }
    }
 }
 
-// ============================================================
 // RESIDUAL ADD
-// ============================================================
 
+template <typename T>
 __global__ void residual_add_kernel(
-    const float *input,
-    const float *residual,
-    float *intermediate,
+    const T *input,
+    const T *residual,
+    T *intermediate,
     size_t count)
 {
    const size_t idx =
@@ -258,20 +335,26 @@ __global__ void residual_add_kernel(
 
    if (idx < count)
    {
-      intermediate[idx] =
-          input[idx] + residual[idx];
+      const float x =
+          load_as_float(input, idx);
+
+      const float r =
+          load_as_float(residual, idx);
+
+      store_from_float(
+          intermediate,
+          idx,
+          x + r);
    }
 }
 
-// ============================================================
 // RMSNORM
-// ============================================================
 
-template <int BLOCK_THREADS>
+template <typename T, int BLOCK_THREADS>
 __global__ void rmsnorm_kernel(
-    const float *__restrict__ input,
-    const float *__restrict__ weight,
-    float *__restrict__ output,
+    const T *__restrict__ input,
+    const T *__restrict__ weight,
+    T *__restrict__ output,
     int rows,
     float eps)
 {
@@ -287,8 +370,8 @@ __global__ void rmsnorm_kernel(
    const size_t base =
        static_cast<size_t>(row) * N;
 
-   const float *x = input + base;
-   float *y = output + base;
+   const T *x = input + base;
+   T *y = output + base;
 
    __shared__ float scratch[BLOCK_THREADS / 32];
 
@@ -302,12 +385,13 @@ __global__ void rmsnorm_kernel(
 
       if (idx < N)
       {
-         const float v = x[idx];
+         const float v =
+             load_as_float(x, idx);
 
          values[i] = v;
 
-         local_sum_sq = fmaf(
-             v, v, local_sum_sq);
+         local_sum_sq =
+             fmaf(v, v, local_sum_sq);
       }
    }
 
@@ -325,25 +409,29 @@ __global__ void rmsnorm_kernel(
 
       if (idx < N)
       {
-         y[idx] =
-             (values[i] * inv_rms) * weight[idx];
+         const float w =
+             load_as_float(weight, idx);
+
+         const float result =
+             (values[i] * inv_rms) * w;
+
+         store_from_float(y, idx, result);
       }
    }
 }
 
-// ============================================================
 // KERNEL LAUNCHERS
-// ============================================================
 
+template <typename T>
 void launch_fused(
-    const float *input,
-    const float *residual,
-    const float *weight,
-    float *output,
+    const T *input,
+    const T *residual,
+    const T *weight,
+    T *output,
     int rows,
     float eps)
 {
-   residual_rmsnorm_kernel<THREADS>
+   residual_rmsnorm_kernel<T, THREADS>
        <<<rows, THREADS>>>(
            input,
            residual,
@@ -355,12 +443,13 @@ void launch_fused(
    CUDA_CHECK(cudaGetLastError());
 }
 
+template <typename T>
 void launch_unfused(
-    const float *input,
-    const float *residual,
-    const float *weight,
-    float *intermediate,
-    float *output,
+    const T *input,
+    const T *residual,
+    const T *weight,
+    T *intermediate,
+    T *output,
     int rows,
     float eps)
 {
@@ -373,15 +462,16 @@ void launch_unfused(
        static_cast<int>(
            (count + ADD_THREADS - 1) / ADD_THREADS);
 
-   residual_add_kernel<<<add_blocks, ADD_THREADS>>>(
-       input,
-       residual,
-       intermediate,
-       count);
+   residual_add_kernel<T>
+       <<<add_blocks, ADD_THREADS>>>(
+           input,
+           residual,
+           intermediate,
+           count);
 
    CUDA_CHECK(cudaGetLastError());
 
-   rmsnorm_kernel<THREADS>
+   rmsnorm_kernel<T, THREADS>
        <<<rows, THREADS>>>(
            intermediate,
            weight,
@@ -391,10 +481,309 @@ void launch_unfused(
 
    CUDA_CHECK(cudaGetLastError());
 }
+template <typename T>
+__global__ void convert_to_float_kernel(
+    const T *input,
+    float *output,
+    size_t count)
+{
+   const size_t idx =
+       static_cast<size_t>(blockIdx.x) *
+           blockDim.x +
+       threadIdx.x;
 
-// ============================================================
+   if (idx < count)
+   {
+      output[idx] = load_as_float(input, idx);
+   }
+}
+
+template <typename T>
+__global__ void convert_from_float_kernel(
+    const float *input,
+    T *output,
+    size_t count)
+{
+   const size_t idx =
+       static_cast<size_t>(blockIdx.x) *
+           blockDim.x +
+       threadIdx.x;
+
+   if (idx < count)
+   {
+      store_from_float(output, idx, input[idx]);
+   }
+}
+template <typename T>
+void run_typed(
+    int rows,
+    unsigned int seed,
+    float eps,
+    const cudaDeviceProp &prop)
+{
+   const size_t count =
+       static_cast<size_t>(rows) * N;
+
+   const size_t data_bytes =
+       count * sizeof(T);
+
+   const size_t weight_bytes =
+       N * sizeof(T);
+
+   // CPU reference buffers (always FP32).
+
+   std::vector<float> h_input(count);
+   std::vector<float> h_residual(count);
+   std::vector<float> h_weight(N);
+
+   std::vector<float> h_fused(count);
+   std::vector<float> h_unfused(count);
+   std::vector<float> h_reference(count);
+
+   // GPU buffers (selected storage type).
+
+   T *d_input = nullptr;
+   T *d_residual = nullptr;
+   T *d_weight = nullptr;
+   T *d_intermediate = nullptr;
+   T *d_fused = nullptr;
+   T *d_unfused = nullptr;
+
+   CUDA_CHECK(cudaMalloc(
+       &d_input, data_bytes));
+
+   CUDA_CHECK(cudaMalloc(
+       &d_residual, data_bytes));
+
+   CUDA_CHECK(cudaMalloc(
+       &d_weight, weight_bytes));
+
+   CUDA_CHECK(cudaMalloc(
+       &d_intermediate, data_bytes));
+
+   CUDA_CHECK(cudaMalloc(
+       &d_fused, data_bytes));
+
+   CUDA_CHECK(cudaMalloc(
+       &d_unfused, data_bytes));
+
+   // GPU initialization.
+
+   launch_gpu_initialization<T>(
+       d_input,
+       d_residual,
+       d_weight,
+       count,
+       seed,
+       prop.maxGridSize[0]);
+
+   CUDA_CHECK(cudaDeviceSynchronize());
+
+   // Convert GPU inputs into FP32 for CPU reference.
+
+   constexpr int CONVERT_THREADS = 256;
+
+   const int data_blocks =
+       static_cast<int>(
+           (count + CONVERT_THREADS - 1) /
+           CONVERT_THREADS);
+
+   const int weight_blocks =
+       (N + CONVERT_THREADS - 1) /
+       CONVERT_THREADS;
+
+   convert_to_float_kernel<T>
+       <<<data_blocks, CONVERT_THREADS>>>(
+           d_input, nullptr, count);
+   float *d_float_input = nullptr;
+   float *d_float_residual = nullptr;
+   float *d_float_weight = nullptr;
+   float *d_float_fused = nullptr;
+   float *d_float_unfused = nullptr;
+
+   CUDA_CHECK(cudaMalloc(
+       &d_float_input, count * sizeof(float)));
+
+   CUDA_CHECK(cudaMalloc(
+       &d_float_residual, count * sizeof(float)));
+
+   CUDA_CHECK(cudaMalloc(
+       &d_float_weight, N * sizeof(float)));
+
+   CUDA_CHECK(cudaMalloc(
+       &d_float_fused, count * sizeof(float)));
+
+   CUDA_CHECK(cudaMalloc(
+       &d_float_unfused, count * sizeof(float)));
+
+   convert_to_float_kernel<T>
+       <<<data_blocks, CONVERT_THREADS>>>(
+           d_input, d_float_input, count);
+
+   convert_to_float_kernel<T>
+       <<<data_blocks, CONVERT_THREADS>>>(
+           d_residual, d_float_residual, count);
+
+   convert_to_float_kernel<T>
+       <<<weight_blocks, CONVERT_THREADS>>>(
+           d_weight, d_float_weight, N);
+
+   CUDA_CHECK(cudaDeviceSynchronize());
+
+   CUDA_CHECK(cudaMemcpy(
+       h_input.data(),
+       d_float_input,
+       count * sizeof(float),
+       cudaMemcpyDeviceToHost));
+
+   CUDA_CHECK(cudaMemcpy(
+       h_residual.data(),
+       d_float_residual,
+       count * sizeof(float),
+       cudaMemcpyDeviceToHost));
+
+   CUDA_CHECK(cudaMemcpy(
+       h_weight.data(),
+       d_float_weight,
+       N * sizeof(float),
+       cudaMemcpyDeviceToHost));
+
+   // Fused implementation.
+
+   launch_fused<T>(
+       d_input,
+       d_residual,
+       d_weight,
+       d_fused,
+       rows,
+       eps);
+
+   // Unfused implementation.
+
+   launch_unfused<T>(
+       d_input,
+       d_residual,
+       d_weight,
+       d_intermediate,
+       d_unfused,
+       rows,
+       eps);
+
+   CUDA_CHECK(cudaDeviceSynchronize());
+
+   // Convert GPU outputs into FP32.
+
+   convert_to_float_kernel<T>
+       <<<data_blocks, CONVERT_THREADS>>>(
+           d_fused, d_float_fused, count);
+
+   convert_to_float_kernel<T>
+       <<<data_blocks, CONVERT_THREADS>>>(
+           d_unfused, d_float_unfused, count);
+
+   CUDA_CHECK(cudaDeviceSynchronize());
+
+   CUDA_CHECK(cudaMemcpy(
+       h_fused.data(),
+       d_float_fused,
+       count * sizeof(float),
+       cudaMemcpyDeviceToHost));
+
+   CUDA_CHECK(cudaMemcpy(
+       h_unfused.data(),
+       d_float_unfused,
+       count * sizeof(float),
+       cudaMemcpyDeviceToHost));
+
+   // CPU reference.
+
+   cpu_reference(
+       h_input,
+       h_residual,
+       h_weight,
+       h_reference,
+       rows,
+       eps);
+
+   const ErrorStats fused_stats =
+       validate(h_fused, h_reference);
+
+   const ErrorStats unfused_stats =
+       validate(h_unfused, h_reference);
+
+   // GPU benchmarks.
+
+   const float fused_ms = benchmark_gpu_ms(
+       [&]()
+       {
+          launch_fused<T>(
+              d_input,
+              d_residual,
+              d_weight,
+              d_fused,
+              rows,
+              eps);
+       });
+
+   const float unfused_ms = benchmark_gpu_ms(
+       [&]()
+       {
+          launch_unfused<T>(
+              d_input,
+              d_residual,
+              d_weight,
+              d_intermediate,
+              d_unfused,
+              rows,
+              eps);
+       });
+
+   // Report results.
+
+   std::cout << "\nData type: "
+             << (std::is_same_v<T, float> ? "FP32" : std::is_same_v<T, __half> ? "FP16"
+                                                                               : "INT8")
+             << '\n';
+
+   std::cout << "Fused latency: "
+             << fused_ms << " ms\n";
+
+   std::cout << "Unfused latency: "
+             << unfused_ms << " ms\n";
+
+   std::cout << "Fused max absolute error: "
+             << fused_stats.max_abs << '\n';
+
+   std::cout << "Unfused max absolute error: "
+             << unfused_stats.max_abs << '\n';
+
+   std::cout << "Fused validation: "
+             << (fused_stats.passed ? "PASS" : "FAIL")
+             << '\n';
+
+   std::cout << "Unfused validation: "
+             << (unfused_stats.passed ? "PASS" : "FAIL")
+             << '\n';
+
+   // Cleanup.
+
+   CUDA_CHECK(cudaFree(d_input));
+   CUDA_CHECK(cudaFree(d_residual));
+   CUDA_CHECK(cudaFree(d_weight));
+   CUDA_CHECK(cudaFree(d_intermediate));
+   CUDA_CHECK(cudaFree(d_fused));
+   CUDA_CHECK(cudaFree(d_unfused));
+
+   CUDA_CHECK(cudaFree(d_float_input));
+   CUDA_CHECK(cudaFree(d_float_residual));
+   CUDA_CHECK(cudaFree(d_float_weight));
+   CUDA_CHECK(cudaFree(d_float_fused));
+   CUDA_CHECK(cudaFree(d_float_unfused));
+
+   if (!fused_stats.passed || !unfused_stats.passed)
+      throw std::runtime_error("Validation failed");
+}
 // CPU REFERENCE
-// ============================================================
 
 void cpu_reference(
     const std::vector<float> &input,
@@ -443,7 +832,7 @@ void cpu_reference(
 
          const double inv_rms =
              1.0 / std::sqrt(
-                 mean_sq + static_cast<double>(eps));
+                       mean_sq + static_cast<double>(eps));
 
          for (int j = 0; j < N; ++j)
          {
@@ -490,9 +879,7 @@ void cpu_reference(
    }
 }
 
-// ============================================================
 // VALIDATION
-// ============================================================
 
 struct ErrorStats
 {
@@ -545,9 +932,7 @@ ErrorStats validate(
    return stats;
 }
 
-// ============================================================
 // GPU BENCHMARK
-// ============================================================
 
 template <typename Fn>
 float benchmark_gpu_ms(
@@ -588,17 +973,18 @@ float benchmark_gpu_ms(
    return elapsed_ms / iterations;
 }
 
-// ============================================================
 // MAIN
-// ============================================================
 
 int main(int argc, char **argv)
 {
    try
    {
+      // COMMAND LINE ARGUMENTS
+
       int rows = 128;
       unsigned int seed = 12345;
       float eps = EPSILON;
+      std::string dtype = "fp32";
 
       if (argc >= 2)
          rows = std::stoi(argv[1]);
@@ -610,6 +996,11 @@ int main(int argc, char **argv)
       if (argc >= 4)
          eps = std::stof(argv[3]);
 
+      if (argc >= 5)
+         dtype = argv[4];
+
+      // ARGUMENT VALIDATION
+
       if (rows <= 0)
          throw std::invalid_argument(
              "rows must be positive");
@@ -618,358 +1009,117 @@ int main(int argc, char **argv)
          throw std::invalid_argument(
              "epsilon must be finite and positive");
 
+      if (dtype != "fp32" &&
+          dtype != "fp16" &&
+          dtype != "int8")
+      {
+         throw std::invalid_argument(
+             "Supported types: fp32, fp16, int8");
+      }
+
+      // CUDA DEVICE INITIALIZATION
+
       CUDA_CHECK(cudaSetDevice(0));
 
       cudaDeviceProp prop{};
 
-      CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+      CUDA_CHECK(cudaGetDeviceProperties(
+          &prop, 0));
 
       if (THREADS > prop.maxThreadsPerBlock)
+      {
          throw std::runtime_error(
              "THREADS exceeds device block limit");
+      }
+
+      // ALLOCATION SIZE VALIDATION
 
       const size_t count =
           static_cast<size_t>(rows) * N;
 
       if (count > SIZE_MAX / sizeof(float))
+      {
          throw std::runtime_error(
              "allocation size overflow");
+      }
 
-      const size_t data_bytes =
-          count * sizeof(float);
+      // GPU INFORMATION
 
-      const size_t weight_bytes =
-          N * sizeof(float);
-
-      // Host arrays are retained for correctness checking.
-      // They are not used to initialize the GPU arrays.
-
-      std::vector<float> h_input(count);
-      std::vector<float> h_residual(count);
-      std::vector<float> h_weight(N);
-
-      std::vector<float> h_fused(count);
-      std::vector<float> h_unfused(count);
-      std::vector<float> h_reference(count);
-
-      // =====================================================
-      // GPU MEMORY ALLOCATION
-      // =====================================================
-
-      float *d_input = nullptr;
-      float *d_residual = nullptr;
-      float *d_weight = nullptr;
-      float *d_intermediate = nullptr;
-      float *d_fused = nullptr;
-      float *d_unfused = nullptr;
-
-      CUDA_CHECK(cudaMalloc(
-          &d_input, data_bytes));
-
-      CUDA_CHECK(cudaMalloc(
-          &d_residual, data_bytes));
-
-      CUDA_CHECK(cudaMalloc(
-          &d_weight, weight_bytes));
-
-      CUDA_CHECK(cudaMalloc(
-          &d_intermediate, data_bytes));
-
-      CUDA_CHECK(cudaMalloc(
-          &d_fused, data_bytes));
-
-      CUDA_CHECK(cudaMalloc(
-          &d_unfused, data_bytes));
-
-      // =====================================================
-      // GPU-SIDE RANDOM INITIALIZATION
-      // =====================================================
-
-      std::cout << "\nGPU initialization: Philox\n";
-
-      launch_gpu_initialization(
-          d_input,
-          d_residual,
-          d_weight,
-          count,
-          seed,
-          prop.maxGridSize[0]);
-
-      CUDA_CHECK(cudaDeviceSynchronize());
-
-      // Initialization-only benchmark.
-      // This measures the three GPU initialization kernels.
-
-      const float init_ms = benchmark_gpu_ms(
-          [&]()
-          {
-             launch_gpu_initialization(
-                 d_input,
-                 d_residual,
-                 d_weight,
-                 count,
-                 seed,
-                 prop.maxGridSize[0]);
-          },
-          5,
-          30);
-
-      // =====================================================
-      // COPY INPUTS TO CPU FOR REFERENCE VALIDATION
-      // =====================================================
-
-      CUDA_CHECK(cudaMemcpy(
-          h_input.data(),
-          d_input,
-          data_bytes,
-          cudaMemcpyDeviceToHost));
-
-      CUDA_CHECK(cudaMemcpy(
-          h_residual.data(),
-          d_residual,
-          data_bytes,
-          cudaMemcpyDeviceToHost));
-
-      CUDA_CHECK(cudaMemcpy(
-          h_weight.data(),
-          d_weight,
-          weight_bytes,
-          cudaMemcpyDeviceToHost));
-
-      // =====================================================
-      // RUN FUSED IMPLEMENTATION
-      // =====================================================
-
-      launch_fused(
-          d_input,
-          d_residual,
-          d_weight,
-          d_fused,
-          rows,
-          eps);
-
-      // =====================================================
-      // RUN UNFUSED IMPLEMENTATION
-      // =====================================================
-
-      launch_unfused(
-          d_input,
-          d_residual,
-          d_weight,
-          d_intermediate,
-          d_unfused,
-          rows,
-          eps);
-
-      CUDA_CHECK(cudaDeviceSynchronize());
-
-      // =====================================================
-      // COPY RESULTS FOR VALIDATION
-      // =====================================================
-
-      CUDA_CHECK(cudaMemcpy(
-          h_fused.data(),
-          d_fused,
-          data_bytes,
-          cudaMemcpyDeviceToHost));
-
-      CUDA_CHECK(cudaMemcpy(
-          h_unfused.data(),
-          d_unfused,
-          data_bytes,
-          cudaMemcpyDeviceToHost));
-
-      // =====================================================
-      // CPU REFERENCE
-      // =====================================================
-
-      cpu_reference(
-          h_input,
-          h_residual,
-          h_weight,
-          h_reference,
-          rows,
-          eps);
-
-      const ErrorStats fused_stats =
-          validate(h_fused, h_reference);
-
-      const ErrorStats unfused_stats =
-          validate(h_unfused, h_reference);
-
-      // =====================================================
-      // GPU PERFORMANCE BENCHMARK
-      // =====================================================
-
-      const float fused_ms = benchmark_gpu_ms(
-          [&]()
-          {
-             launch_fused(
-                 d_input,
-                 d_residual,
-                 d_weight,
-                 d_fused,
-                 rows,
-                 eps);
-          });
-
-      const float unfused_ms = benchmark_gpu_ms(
-          [&]()
-          {
-             launch_unfused(
-                 d_input,
-                 d_residual,
-                 d_weight,
-                 d_intermediate,
-                 d_unfused,
-                 rows,
-                 eps);
-          });
-
-      // Three logical arrays are read/written in the fused
-      // implementation: input, residual and output.
-      //
-      // This is an estimated logical bandwidth, not a
-      // measurement of physical DRAM traffic.
-
-      const double logical_bytes =
-          3.0 * static_cast<double>(data_bytes);
-
-      const double bandwidth_gbs =
-          logical_bytes / (fused_ms * 1.0e6);
-
-      const double elements_per_second =
-          static_cast<double>(count) /
-          (fused_ms * 1.0e-3);
-
-      // =====================================================
-      // RESULTS
-      // =====================================================
-
-      std::cout << "\n-----------------------------\n";
-
+      std::cout << "\n================================\n";
       std::cout << "CUDA RESIDUAL RMSNORM\n";
-
-      std::cout << "-----------------------------\n";
+      std::cout << "================================\n";
 
       std::cout << "GPU: "
-                << prop.name << "\n";
+                << prop.name << '\n';
 
       std::cout << "Architecture: "
                 << prop.major << "."
-                << prop.minor << "\n";
+                << prop.minor << '\n';
 
       std::cout << "SM Count: "
-                << prop.multiProcessorCount << "\n";
+                << prop.multiProcessorCount << '\n';
 
       std::cout << "Rows: "
-                << rows << "\n";
+                << rows << '\n';
 
       std::cout << "Row length: "
-                << N << "\n";
+                << N << '\n';
 
-      std::cout << "Data Type: FP32\n";
+      std::cout << "Data Type: "
+                << dtype << '\n';
 
       std::cout << "Threads/Block: "
-                << THREADS << "\n";
+                << THREADS << '\n';
 
       std::cout << "Epsilon: "
-                << eps << "\n";
+                << eps << '\n';
 
       std::cout << "Random Seed: "
-                << seed << "\n";
+                << seed << '\n';
 
-      std::cout << std::scientific
-                << std::setprecision(6);
+      // DATA TYPE DISPATCH
 
-      // =====================================================
-      // INITIALIZATION RESULTS
-      // =====================================================
+      std::cout << "\nStarting execution...\n";
 
-      std::cout << "\nINITIALIZATION\n";
-
-      std::cout << "Philox initialization: "
-                << init_ms << " ms\n";
-
-      // =====================================================
-      // CORRECTNESS RESULTS
-      // =====================================================
-
-      std::cout << "\nCORRECTNESS\n";
-
-      std::cout << "Fused max absolute error: "
-                << fused_stats.max_abs << "\n";
-
-      std::cout << "Fused max relative error: "
-                << fused_stats.max_rel << "\n";
-
-      std::cout << "Fused finite outputs: "
-                << (fused_stats.all_finite
-                        ? "PASS"
-                        : "FAIL")
-                << "\n";
-
-      std::cout << "Fused results: "
-                << (fused_stats.passed
-                        ? "PASS"
-                        : "FAIL")
-                << "\n";
-
-      std::cout << "Unfused max absolute error: "
-                << unfused_stats.max_abs << "\n";
-
-      std::cout << "Unfused results: "
-                << (unfused_stats.passed
-                        ? "PASS"
-                        : "FAIL")
-                << "\n";
-
-      // =====================================================
-      // PERFORMANCE RESULTS
-      // =====================================================
-
-      std::cout << "\nPERFORMANCE\n";
-
-      std::cout << "Fused latency: "
-                << fused_ms << " ms\n";
-
-      std::cout << "Unfused latency: "
-                << unfused_ms << " ms\n";
-
-      std::cout << "Estimated bandwidth: "
-                << bandwidth_gbs << " GB/s\n";
-
-      std::cout << "Elements/second: "
-                << elements_per_second << "\n";
-
-      if (fused_ms > 0.0f)
+      if (dtype == "fp32")
       {
-         std::cout << "Fused speedup: "
-                   << unfused_ms / fused_ms
-                   << "x\n";
+         std::cout << "\nRunning FP32 implementation\n";
+
+         run_typed<float>(
+             rows,
+             seed,
+             eps,
+             prop);
+      }
+      else if (dtype == "fp16")
+      {
+         std::cout << "\nRunning FP16 implementation\n";
+
+         run_typed<__half>(
+             rows,
+             seed,
+             eps,
+             prop);
+      }
+      else if (dtype == "int8")
+      {
+         std::cout << "\nRunning INT8 implementation\n";
+
+         run_typed<int8_t>(
+             rows,
+             seed,
+             eps,
+             prop);
       }
 
-      // =====================================================
-      // MEMORY CLEANUP
-      // =====================================================
+      std::cout << "\nExecution completed successfully.\n";
 
-      CUDA_CHECK(cudaFree(d_input));
-      CUDA_CHECK(cudaFree(d_residual));
-      CUDA_CHECK(cudaFree(d_weight));
-      CUDA_CHECK(cudaFree(d_intermediate));
-      CUDA_CHECK(cudaFree(d_fused));
-      CUDA_CHECK(cudaFree(d_unfused));
-
-      return (
-          fused_stats.passed &&
-          unfused_stats.passed)
-                 ? EXIT_SUCCESS
-                 : EXIT_FAILURE;
+      return EXIT_SUCCESS;
    }
    catch (const std::exception &e)
    {
-      std::cerr << "Error: "
-                << e.what() << "\n";
+      std::cerr << "\nError: "
+                << e.what() << '\n';
 
       return EXIT_FAILURE;
    }
